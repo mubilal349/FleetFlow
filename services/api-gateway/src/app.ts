@@ -166,6 +166,18 @@ export const buildApp = async () => {
   });
 
   // =========================
+  // Tracking Service
+  // =========================
+  const trackingServiceUrl =
+    process.env.TRACKING_SERVICE_URL || "http://localhost:4012";
+
+  await app.register(proxy, {
+    upstream: trackingServiceUrl,
+    prefix: "/api/tracking",
+    rewritePrefix: "/tracking",
+  });
+
+  // =========================
   // Gateway Routes
   // =========================
 
