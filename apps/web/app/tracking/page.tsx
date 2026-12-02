@@ -5,6 +5,7 @@ import {
   useEffect,
   useMemo,
   useState,
+  useRef,
   type FormEvent,
   type ReactNode,
 } from "react";
@@ -36,6 +37,7 @@ import {
 import DashboardHeader from "../../components/dashboard/DashboardHeader";
 import DashboardSidebar from "../../components/dashboard/DashboardSidebar";
 import { useSidebar } from "@/context/SidebarContext";
+import "leaflet/dist/leaflet.css";
 
 const configuredApiBase = (
   process.env.NEXT_PUBLIC_API_URL || "http://localhost:4000"
@@ -287,6 +289,16 @@ export default function TrackingPage() {
   const [selectedLocation, setSelectedLocation] =
     useState<TrackingLocation | null>(null);
 
+  // Live map state
+  const [selectedVehicleId, setSelectedVehicleId] = useState("");
+  const [mapReady, setMapReady] = useState(false);
+  const [autoFollow, setAutoFollow] = useState(true);
+  const mapContainerRef = useRef<HTMLDivElement | null>(null);
+  const mapRef = useRef<any>(null);
+  const leafletRef = useRef<any>(null);
+  const markersRef = useRef<Record<string, any>>({});
+  const routeLineRef = useRef<any>(null);
+
   const [form, setForm] = useState<TrackingForm>(EMPTY_FORM);
 
   // API request helper
@@ -346,27 +358,182 @@ export default function TrackingPage() {
   );
 
   // Fetch live locations
-  const fetchLiveLocations = useCallback(async () => {
-    setLoading(true);
-    setError("");
+  const fetchLiveLocations = useCallback(
+    async (silent = false) => {
+      if (!silent) setLoading(true);
+      if (!silent) setError("");
 
-    try {
-      const response = await request("/tracking/vehicles/live");
-      setLocations(getLocationList(response));
-    } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Unable to load live vehicle locations.",
-      );
-    } finally {
-      setLoading(false);
-    }
-  }, [request]);
+      try {
+        const response = await request("/tracking/vehicles/live");
+        setLocations(getLocationList(response));
+      } catch (err) {
+        if (!silent) {
+          setError(
+            err instanceof Error
+              ? err.message
+              : "Unable to load live vehicle locations.",
+          );
+        }
+      } finally {
+        if (!silent) setLoading(false);
+      }
+    },
+    [request],
+  );
 
   useEffect(() => {
     void fetchLiveLocations();
+
+    // Refresh GPS positions without reloading the whole records table.
+    const interval = window.setInterval(() => {
+      void fetchLiveLocations(true);
+    }, 5000);
+
+    return () => window.clearInterval(interval);
   }, [fetchLiveLocations]);
+
+  // Initialize the interactive OpenStreetMap map.
+  useEffect(() => {
+    let cancelled = false;
+
+    const initializeMap = async () => {
+      if (!mapContainerRef.current || mapRef.current) return;
+
+      const L = await import("leaflet");
+      if (cancelled || !mapContainerRef.current) return;
+
+      leafletRef.current = L;
+
+      const map = L.map(mapContainerRef.current, {
+        center: [31.5204, 74.3587],
+        zoom: 6,
+        zoomControl: false,
+      });
+
+      L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+        maxZoom: 19,
+        attribution:
+          '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+      }).addTo(map);
+
+      L.control.zoom({ position: "bottomright" }).addTo(map);
+      mapRef.current = map;
+      setMapReady(true);
+    };
+
+    void initializeMap();
+
+    return () => {
+      cancelled = true;
+      if (mapRef.current) {
+        mapRef.current.remove();
+        mapRef.current = null;
+        markersRef.current = {};
+        routeLineRef.current = null;
+      }
+    };
+  }, []);
+
+  // Keep one marker per vehicle and move it when fresh GPS coordinates arrive.
+  useEffect(() => {
+    if (!mapReady || !mapRef.current || !leafletRef.current) return;
+
+    const L = leafletRef.current;
+    const map = mapRef.current;
+    const latestByVehicle = new Map<string, TrackingLocation>();
+
+    for (const location of locations) {
+      if (!location.vehicleId) continue;
+      const previous = latestByVehicle.get(location.vehicleId);
+      const currentTime = new Date(
+        location.recordedAt || location.createdAt || 0,
+      ).getTime();
+      const previousTime = previous
+        ? new Date(previous.recordedAt || previous.createdAt || 0).getTime()
+        : -1;
+
+      if (!previous || currentTime >= previousTime) {
+        latestByVehicle.set(location.vehicleId, location);
+      }
+    }
+
+    const activeIds = new Set(latestByVehicle.keys());
+
+    Object.entries(markersRef.current).forEach(([id, marker]) => {
+      if (!activeIds.has(id)) {
+        map.removeLayer(marker);
+        delete markersRef.current[id];
+      }
+    });
+
+    latestByVehicle.forEach((location, id) => {
+      const position: [number, number] = [
+        location.latitude,
+        location.longitude,
+      ];
+
+      const icon = L.divIcon({
+        className: "fleetflow-map-marker",
+        html: `<div style="width:40px;height:40px;border:3px solid white;border-radius:50%;background:#2563eb;box-shadow:0 3px 12px rgba(15,23,42,.35);display:flex;align-items:center;justify-content:center;color:white;font-size:19px;">🚚</div>`,
+        iconSize: [40, 40],
+        iconAnchor: [20, 20],
+      });
+
+      if (markersRef.current[id]) {
+        markersRef.current[id].setLatLng(position);
+        markersRef.current[id].setIcon(icon);
+      } else {
+        markersRef.current[id] = L.marker(position, { icon }).addTo(map);
+      }
+
+      markersRef.current[id].bindPopup(
+        `<strong>Vehicle:</strong> ${String(id).replace(/[&<>"']/g, "")}<br/><strong>Speed:</strong> ${Number(location.speed || 0)} km/h`,
+      );
+
+      if (selectedVehicleId === id && autoFollow) {
+        map.panTo(position, { animate: true, duration: 0.6 });
+      }
+    });
+
+    if (selectedVehicleId && history.length > 1) {
+      const points = history
+        .filter(
+          (point) =>
+            Number.isFinite(point.latitude) && Number.isFinite(point.longitude),
+        )
+        .map((point) => [point.latitude, point.longitude] as [number, number]);
+
+      if (routeLineRef.current) {
+        map.removeLayer(routeLineRef.current);
+        routeLineRef.current = null;
+      }
+
+      if (points.length > 1) {
+        routeLineRef.current = L.polyline(points, {
+          color: "#2563eb",
+          weight: 5,
+          opacity: 0.8,
+        }).addTo(map);
+      }
+    } else if (routeLineRef.current) {
+      map.removeLayer(routeLineRef.current);
+      routeLineRef.current = null;
+    }
+  }, [locations, mapReady, selectedVehicleId, autoFollow, history]);
+
+  // Focus the selected vehicle on the map.
+  useEffect(() => {
+    if (!mapReady || !selectedVehicleId || !mapRef.current) return;
+    const selected = locations.find(
+      (location) => location.vehicleId === selectedVehicleId,
+    );
+    if (selected) {
+      mapRef.current.setView([selected.latitude, selected.longitude], 15, {
+        animate: true,
+      });
+      markersRef.current[selectedVehicleId]?.openPopup();
+    }
+  }, [selectedVehicleId, mapReady, locations]);
 
   // Vehicle latest location
   const fetchVehicleLocation = async () => {
@@ -414,6 +581,7 @@ export default function TrackingPage() {
       );
 
       setHistory(getLocationList(response));
+      setSelectedVehicleId(vehicleId.trim());
       setSuccess("Vehicle tracking history loaded successfully.");
     } catch (err) {
       setError(
@@ -510,6 +678,7 @@ export default function TrackingPage() {
 
       setModal(null);
       setForm(EMPTY_FORM);
+      setSelectedVehicleId(form.vehicleId.trim());
       setSuccess("GPS location submitted successfully.");
 
       await fetchLiveLocations();
@@ -883,6 +1052,206 @@ export default function TrackingPage() {
               iconClass="bg-emerald-50 text-emerald-600 dark:bg-emerald-400/10 dark:text-emerald-400"
             />
           </div>
+
+          {/* Live Vehicle Map */}
+          <section className="mb-7 overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm dark:border-slate-800 dark:bg-slate-900">
+            <div className="flex flex-col gap-3 border-b border-slate-200 p-4 dark:border-slate-800 sm:flex-row sm:items-center sm:justify-between sm:p-5">
+              <div>
+                <h2 className="flex items-center gap-2 text-lg font-bold text-slate-900 dark:text-white">
+                  <Navigation size={19} className="text-blue-600" />
+                  Live Vehicle Map
+                  <span className="ml-1 inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-700 dark:bg-emerald-400/10 dark:text-emerald-400">
+                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-500" />
+                    LIVE
+                  </span>
+                </h2>
+                <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+                  Select a vehicle to follow its latest GPS position. Locations
+                  refresh every 5 seconds.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setAutoFollow((current) => !current)}
+                  className={
+                    autoFollow ? primaryButtonClass : secondaryButtonClass
+                  }
+                >
+                  <Navigation size={16} />
+                  {autoFollow ? "Following vehicle" : "Enable follow"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (selectedVehicleId) {
+                      const selected = locations.find(
+                        (item) => item.vehicleId === selectedVehicleId,
+                      );
+                      if (selected && mapRef.current) {
+                        mapRef.current.setView(
+                          [selected.latitude, selected.longitude],
+                          16,
+                          { animate: true },
+                        );
+                      }
+                    } else if (mapRef.current && locations.length) {
+                      const bounds = locations.map(
+                        (item) =>
+                          [item.latitude, item.longitude] as [number, number],
+                      );
+                      mapRef.current.fitBounds(bounds, {
+                        padding: [40, 40],
+                        maxZoom: 14,
+                      });
+                    }
+                  }}
+                  className={secondaryButtonClass}
+                >
+                  <MapPin size={16} />
+                  {selectedVehicleId ? "Center vehicle" : "Fit all vehicles"}
+                </button>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-[280px_minmax(0,1fr)]">
+              <div className="border-b border-slate-200 dark:border-slate-800 lg:border-b-0 lg:border-r">
+                <div className="flex items-center justify-between px-4 py-3">
+                  <p className="text-sm font-semibold text-slate-900 dark:text-white">
+                    Reporting vehicles
+                  </p>
+                  <span className="rounded-full bg-blue-50 px-2.5 py-1 text-xs font-semibold text-blue-700 dark:bg-blue-400/10 dark:text-blue-400">
+                    {new Set(locations.map((item) => item.vehicleId)).size}{" "}
+                    online
+                  </span>
+                </div>
+
+                <div className="max-h-[420px] overflow-y-auto p-2">
+                  {Array.from(
+                    new Map(
+                      locations
+                        .filter((item) => item.vehicleId)
+                        .map((item) => [item.vehicleId, item]),
+                    ).values(),
+                  ).map((location) => {
+                    const active = selectedVehicleId === location.vehicleId;
+                    return (
+                      <button
+                        key={location.vehicleId}
+                        type="button"
+                        onClick={() => {
+                          setSelectedVehicleId(location.vehicleId);
+                          setVehicleId(location.vehicleId);
+                          setHistory([]);
+                          setAutoFollow(true);
+                        }}
+                        className={`mb-1 w-full rounded-xl border p-3 text-left transition ${
+                          active
+                            ? "border-blue-300 bg-blue-50 dark:border-blue-800 dark:bg-blue-400/10"
+                            : "border-transparent hover:bg-slate-50 dark:hover:bg-slate-800"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="truncate text-sm font-semibold text-slate-900 dark:text-white">
+                            {location.vehicleId}
+                          </span>
+                          <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-500" />
+                        </div>
+                        <div className="mt-2 flex items-center justify-between text-xs text-slate-500">
+                          <span>{location.speed ?? 0} km/h</span>
+                          <span>
+                            {formatDate(
+                              location.recordedAt || location.createdAt,
+                            )}
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })}
+
+                  {locations.length === 0 && (
+                    <div className="px-4 py-10 text-center">
+                      <Radio size={25} className="mx-auto text-slate-400" />
+                      <p className="mt-2 text-sm font-medium text-slate-700 dark:text-slate-300">
+                        No live GPS signals
+                      </p>
+                      <p className="mt-1 text-xs text-slate-500">
+                        Submit a GPS location or connect a vehicle GPS device.
+                      </p>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="relative min-w-0">
+                <div
+                  ref={mapContainerRef}
+                  className="z-0 h-[430px] w-full bg-slate-100 dark:bg-slate-800 sm:h-[520px]"
+                />
+
+                <div className="pointer-events-none absolute left-4 top-4 z-[400] rounded-xl border border-slate-200 bg-white/95 px-3 py-2 shadow-sm dark:border-slate-700 dark:bg-slate-900/95">
+                  <p className="text-xs font-semibold text-slate-800 dark:text-white">
+                    {selectedVehicleId
+                      ? `Tracking: ${selectedVehicleId}`
+                      : "All reporting vehicles"}
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-slate-500">
+                    {selectedVehicleId
+                      ? "Selected vehicle location"
+                      : "Choose a vehicle from the list"}
+                  </p>
+                </div>
+
+                {selectedVehicleId && (
+                  <div className="absolute bottom-4 left-4 right-4 z-[400] rounded-xl border border-slate-200 bg-white/95 p-3 shadow-lg dark:border-slate-700 dark:bg-slate-900/95 sm:left-auto sm:right-4 sm:w-72">
+                    {(() => {
+                      const current = locations.find(
+                        (item) => item.vehicleId === selectedVehicleId,
+                      );
+                      if (!current) {
+                        return (
+                          <p className="text-sm text-slate-500">
+                            Waiting for the selected vehicle's next GPS update.
+                          </p>
+                        );
+                      }
+                      return (
+                        <>
+                          <div className="flex items-center justify-between gap-2">
+                            <p className="truncate text-sm font-bold text-slate-900 dark:text-white">
+                              {current.vehicleId}
+                            </p>
+                            <span className="rounded-full bg-emerald-50 px-2 py-1 text-[10px] font-semibold text-emerald-700 dark:bg-emerald-400/10 dark:text-emerald-400">
+                              GPS ACTIVE
+                            </span>
+                          </div>
+                          <div className="mt-3 grid grid-cols-2 gap-2 text-xs">
+                            <div className="rounded-lg bg-slate-100 p-2 dark:bg-slate-800">
+                              <p className="text-slate-500">Speed</p>
+                              <p className="mt-1 font-bold text-slate-900 dark:text-white">
+                                {current.speed ?? 0} km/h
+                              </p>
+                            </div>
+                            <div className="rounded-lg bg-slate-100 p-2 dark:bg-slate-800">
+                              <p className="text-slate-500">Heading</p>
+                              <p className="mt-1 font-bold text-slate-900 dark:text-white">
+                                {current.heading ?? 0}°
+                              </p>
+                            </div>
+                          </div>
+                          <p className="mt-2 text-[11px] text-slate-500">
+                            {current.latitude.toFixed(6)},{" "}
+                            {current.longitude.toFixed(6)}
+                          </p>
+                        </>
+                      );
+                    })()}
+                  </div>
+                )}
+              </div>
+            </div>
+          </section>
 
           {/* Live Tracking Records */}
           <section className="mb-7 overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm dark:border-slate-800 dark:bg-slate-900">
